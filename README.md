@@ -297,20 +297,18 @@ On backend restart, `recoverAllJunctions()` runs before accepting requests:
 
 # 6. AI / Tool Usage
 
-This project was developed with assistance from **Amazon Q Developer** (AI coding assistant in VS Code).
+AI tools were used as development assistants throughout the project development process.
 
-**AI was used for:**
-- Scaffolding boilerplate (package.json, folder structure)
-- Generating Mongoose schema definitions
-- Writing Jest test cases for domain logic
-- Drafting this README
+**AI Tools Used:**
+- **Cloud AI:** Understanding requirements, planning architecture, explaining complex backend logic, and debugging.
 
-**All critical logic was human-designed and verified:**
-- The AsyncQueue concurrency strategy
-- The TrafficStateMachine transition logic
-- The safety invariant checker
-- The deterministic scheduling formula
-- The crash recovery protocol
-- The desired vs actual state separation
+**Areas of AI Assistance:**
+- Understanding the traffic signal state machine.
+- Designing REST API structures.
+- Understanding concurrency and race-condition prevention.
+- Debugging backend and frontend issues.
+- Reviewing code structure and documentation.
 
-All 27 tests were run and verified to pass before submission.
+**Developer Responsibility:**
+
+All AI-generated suggestions were reviewed and evaluated before implementation. I am responsible for understanding the project logic, implementation decisions, testing, and final submission.
