@@ -10,16 +10,11 @@ const { getGroupForDirection } = require('../domain/scheduler');
 const asyncQueue = require('../utils/asyncQueue');
 const { audit } = require('../utils/auditLogger');
 
-let _io = null; // Socket.IO instance, injected at startup
-
+let _io = null;
 function setIO(io) { _io = io; }
+function emit(event, data) { if (_io) _io.emit(event, data); }
 
-function emit(event, data) {
-  if (_io) _io.emit(event, data);
-}
-
-// ─── Transition Scheduler ────────────────────────────────────────────────────
-// Tracks active timers per junction to avoid duplicate timers
+// ─── Transition Timers ────────────────────────────────────────────────────────
 const transitionTimers = new Map();
 
 function clearTransitionTimer(junctionId) {
@@ -29,16 +24,16 @@ function clearTransitionTimer(junctionId) {
 
 function scheduleTransitionAdvance(junctionId, delayMs) {
   clearTransitionTimer(junctionId);
-  const timer = setTimeout(() => advanceTransitionPhase(junctionId), delayMs);
+  const timer = setTimeout(() => advanceTransitionPhase(junctionId), Math.max(0, delayMs));
   transitionTimers.set(junctionId, timer);
 }
 
-// ─── Controller Command Timeout Tracker ──────────────────────────────────────
+// ─── Controller Command Timeouts ──────────────────────────────────────────────
 const commandTimeouts = new Map();
 
 function scheduleCommandTimeout(junctionId, commandId, delayMs) {
   const key = `${junctionId}:${commandId}`;
-  const t = setTimeout(() => handleCommandTimeout(junctionId, commandId), delayMs);
+  const t = setTimeout(() => handleCommandTimeout(junctionId, commandId), Math.max(0, delayMs));
   commandTimeouts.set(key, t);
 }
 
@@ -48,11 +43,91 @@ function clearCommandTimeout(junctionId, commandId) {
   if (t) { clearTimeout(t); commandTimeouts.delete(key); }
 }
 
-// ─── Core Operations (all run inside asyncQueue) ─────────────────────────────
+// ─── Internal helpers (run INSIDE an existing queue task — no re-enqueue) ────
 
 /**
- * Advance the active transition phase for a junction.
+ * Issue a controller command. Desired signals are set by caller.
+ * Actual signals are NOT updated here — only on ACK.
  */
+async function _issueControllerCommand(junctionId, desiredSignals) {
+  const commandId = uuidv4();
+  const timeoutMs = parseInt(process.env.CONTROLLER_TIMEOUT_MS) || 5000;
+
+  await ControllerCommand.create({
+    command_id: commandId,
+    junction_id: junctionId,
+    signals: desiredSignals,
+    status: 'PENDING',
+    issued_at: new Date(),
+    timeout_at: new Date(Date.now() + timeoutMs),
+  });
+
+  await Junction.updateOne({ junctionId }, { pendingCommandId: commandId });
+  scheduleCommandTimeout(junctionId, commandId, timeoutMs);
+  emit('controller:command', { junctionId, commandId, signals: desiredSignals });
+  return commandId;
+}
+
+/**
+ * Start a safe transition or apply directly if no conflict.
+ * Must be called INSIDE a queue task (no asyncQueue.enqueue here).
+ */
+async function _startTransitionOrApply(junction, targetSignals, triggeredBy) {
+  const junctionId = junction.junctionId;
+  const targetGroup = _getGroupFromSignals(targetSignals, junction.directions);
+
+  const phases = TrafficStateMachine.requiredTransitionPhases(
+    junction.actualSignals,
+    targetGroup,
+    junction.directions
+  );
+
+  junction.desiredSignals = { ...targetSignals };
+
+  if (phases.length === 0) {
+    // No conflicting greens — issue command, actual updated on ACK
+    junction.activeTransition = null;
+    await junction.save();
+    await _issueControllerCommand(junctionId, targetSignals);
+  } else {
+    // Must go YELLOW → ALL_RED → GREEN
+    clearTransitionTimer(junctionId);
+    const transition = TrafficStateMachine.buildTransition(
+      junction.actualSignals,
+      targetSignals,
+      junction.directions,
+      triggeredBy
+    );
+    junction.activeTransition = transition;
+    // During transition, actual signals reflect physical state (YELLOW phase)
+    junction.actualSignals = { ...transition.yellowSignals };
+    await junction.save();
+    scheduleTransitionAdvance(junctionId, TIMING.YELLOW_DURATION_MS);
+  }
+}
+
+function _getGroupFromSignals(signals, directions) {
+  const greenDirs = directions.filter(d => signals[d] === SIGNAL.GREEN);
+  if (greenDirs.length === 0) return null;
+  return getGroupForDirection(greenDirs[0]);
+}
+
+/**
+ * Run scheduler — must be called INSIDE a queue task.
+ */
+async function _runSchedulerInternal(junction) {
+  if (junction.mode !== MODE.AUTOMATIC) return;
+  if (junction.activeTransition) return;
+
+  const result = TrafficStateMachine.computeNextDesired(junction);
+  if (!result) return;
+
+  await _startTransitionOrApply(junction, result.desiredSignals, 'SCHEDULER');
+  emit('junction:updated', await getJunctionState(junction.junctionId));
+}
+
+// ─── Transition Phase Advancement ────────────────────────────────────────────
+
 async function advanceTransitionPhase(junctionId) {
   await asyncQueue.enqueue(junctionId, async () => {
     const junction = await Junction.findOne({ junctionId });
@@ -62,72 +137,40 @@ async function advanceTransitionPhase(junctionId) {
     const result = TrafficStateMachine.advanceTransition(transition);
 
     if (result.done) {
-      // Transition complete — apply desired signals, issue controller command
-      junction.actualSignals = { ...result.actualSignals };
+      // Transition complete — desired signals are now ready to send to controller
+      // actual signals stay as ALL_RED until ACK confirms
       junction.activeTransition = null;
-
+      // actualSignals remain ALL_RED until controller ACKs
       await junction.save();
 
-      await issueControllerCommand(junctionId, result.actualSignals);
+      await _issueControllerCommand(junctionId, junction.desiredSignals);
 
       await audit({
         junction_id: junctionId,
         event_type: 'TRANSITION_COMPLETE',
         mode: junction.mode,
         previous_state: transition.fromSignals,
-        new_state: result.actualSignals,
+        new_state: junction.desiredSignals,
         result: 'INFO',
         metadata: { triggeredBy: transition.triggeredBy },
       });
 
       emit('junction:updated', await getJunctionState(junctionId));
-
-      // After completing a transition, run the scheduler to see if another is needed
-      await runScheduler(junctionId);
     } else {
-      // Move to next phase
+      // Advance to ALL_RED phase
       junction.activeTransition.phase = result.phase;
       junction.activeTransition.phaseStartedAt = new Date();
       junction.actualSignals = { ...result.actualSignals };
-
       await junction.save();
-      emit('junction:updated', await getJunctionState(junctionId));
 
-      const delay = result.phase === TRANSITION_PHASE.ALL_RED
-        ? TIMING.ALL_RED_DURATION_MS
-        : TIMING.YELLOW_DURATION_MS;
-      scheduleTransitionAdvance(junctionId, delay);
+      emit('junction:updated', await getJunctionState(junctionId));
+      scheduleTransitionAdvance(junctionId, TIMING.ALL_RED_DURATION_MS);
     }
   });
 }
 
-/**
- * Issue a controller command for new signals.
- */
-async function issueControllerCommand(junctionId, signals) {
-  const commandId = uuidv4();
-  const timeoutMs = parseInt(process.env.CONTROLLER_TIMEOUT_MS) || 5000;
+// ─── Controller Command Timeout ───────────────────────────────────────────────
 
-  await ControllerCommand.create({
-    command_id: commandId,
-    junction_id: junctionId,
-    signals,
-    status: 'PENDING',
-    issued_at: new Date(),
-    timeout_at: new Date(Date.now() + timeoutMs),
-  });
-
-  await Junction.updateOne({ junctionId }, { pendingCommandId: commandId });
-
-  scheduleCommandTimeout(junctionId, commandId, timeoutMs);
-
-  emit('controller:command', { junctionId, commandId, signals });
-  return commandId;
-}
-
-/**
- * Handle controller command timeout → DEGRADED mode.
- */
 async function handleCommandTimeout(junctionId, commandId) {
   await asyncQueue.enqueue(junctionId, async () => {
     const cmd = await ControllerCommand.findOne({ command_id: commandId });
@@ -140,6 +183,7 @@ async function handleCommandTimeout(junctionId, commandId) {
     const junction = await Junction.findOne({ junctionId });
     if (!junction) return;
 
+    // On timeout: desired ≠ actual → DEGRADED. Do NOT update actualSignals.
     const prevMode = junction.mode;
     junction.mode = MODE.DEGRADED;
     junction.controllerStatus = 'TIMEOUT';
@@ -161,65 +205,15 @@ async function handleCommandTimeout(junctionId, commandId) {
   });
 }
 
-/**
- * Run the automatic scheduler for a junction.
- * Starts a transition if needed.
- */
-async function runScheduler(junctionId) {
-  const junction = await Junction.findOne({ junctionId });
-  if (!junction) return;
-  if (junction.mode !== MODE.AUTOMATIC) return;
-  if (junction.activeTransition) return;
-
-  const result = TrafficStateMachine.computeNextDesired(junction);
-  if (!result) return;
-
-  const { desiredSignals, nextGroup } = result;
-
-  const phases = TrafficStateMachine.requiredTransitionPhases(
-    junction.desiredSignals,
-    nextGroup,
-    junction.directions
-  );
-
-  junction.desiredSignals = desiredSignals;
-
-  if (phases.length === 0) {
-    // No conflicting greens currently — apply directly
-    junction.actualSignals = { ...desiredSignals };
-    await junction.save();
-    await issueControllerCommand(junctionId, desiredSignals);
-    emit('junction:updated', await getJunctionState(junctionId));
-  } else {
-    // Must go through YELLOW → ALL_RED
-    const transition = TrafficStateMachine.buildTransition(
-      junction.actualSignals,
-      desiredSignals,
-      junction.directions,
-      'SCHEDULER'
-    );
-    junction.activeTransition = transition;
-    junction.actualSignals = { ...transition.yellowSignals };
-    await junction.save();
-
-    emit('junction:updated', await getJunctionState(junctionId));
-    scheduleTransitionAdvance(junctionId, TIMING.YELLOW_DURATION_MS);
-  }
-}
-
 // ─── Public API ───────────────────────────────────────────────────────────────
 
-/**
- * Create a new junction.
- */
 async function createJunction({ junctionId, name, directions }) {
   const dirs = directions || ['NORTH', 'SOUTH', 'EAST', 'WEST'];
   const signals = TrafficStateMachine.buildInitialSignals(dirs);
   const queues = TrafficStateMachine.buildInitialQueues(dirs);
 
   const junction = await Junction.create({
-    junctionId,
-    name,
+    junctionId, name,
     directions: dirs,
     mode: MODE.AUTOMATIC,
     desiredSignals: signals,
@@ -227,26 +221,17 @@ async function createJunction({ junctionId, name, directions }) {
     queues,
   });
 
-  await audit({
-    junction_id: junctionId,
-    event_type: 'JUNCTION_CREATED',
-    result: 'INFO',
-    metadata: { name, directions: dirs },
-  });
-
+  await audit({ junction_id: junctionId, event_type: 'JUNCTION_CREATED', result: 'INFO', metadata: { name, directions: dirs } });
   emit('junction:created', junction.toObject());
   return junction;
 }
 
 /**
- * Process a telemetry event (VEHICLE_ARRIVED | VEHICLE_CLEARED).
- * Idempotent via event_id deduplication.
+ * Process telemetry event — idempotent, deadlock-free.
+ * Emergency handling runs INSIDE the same queue task (no nested enqueue).
  */
 async function processTelemetryEvent(payload) {
-  const {
-    event_id, vehicle_id, vehicle_type, direction,
-    event_type, sequence_no, junction_id, timestamp,
-  } = payload;
+  const { event_id, vehicle_id, vehicle_type, direction, event_type, sequence_no, junction_id, timestamp } = payload;
 
   return asyncQueue.enqueue(junction_id, async () => {
     // Idempotency check
@@ -261,8 +246,13 @@ async function processTelemetryEvent(payload) {
       return { error: 'Junction not found' };
     }
 
-    let patch, auditResult, auditReason;
+    // Validate direction
+    if (!junction.directions.includes(direction)) {
+      await TelemetryEvent.create({ ...payload, processed: false, error: `Invalid direction: ${direction}` });
+      return { error: `Invalid direction: ${direction}` };
+    }
 
+    let patch;
     if (event_type === 'VEHICLE_ARRIVED') {
       patch = TrafficStateMachine.processArrival(junction, {
         direction, vehicle_id, vehicle_type, arrived_at: new Date(timestamp),
@@ -276,7 +266,6 @@ async function processTelemetryEvent(payload) {
       return { error: patch.error };
     }
 
-    // Apply queue patch with optimistic concurrency
     const prevQueues = JSON.parse(JSON.stringify(junction.queues));
     junction.queues = patch.queues;
 
@@ -287,109 +276,66 @@ async function processTelemetryEvent(payload) {
       }
     }
 
-    // Emergency detection
-    if (event_type === 'VEHICLE_ARRIVED' && vehicle_type === 'EMERGENCY') {
-      await junction.save();
-      await TelemetryEvent.create({ ...payload, processed: true, result: 'ACCEPTED' });
-      await handleEmergencyArrival(junction_id, direction, vehicle_id);
-      emit('junction:updated', await getJunctionState(junction_id));
-      return { result: 'ACCEPTED', emergency: true };
-    }
-
     await junction.save();
-
     await TelemetryEvent.create({ ...payload, processed: true, result: 'ACCEPTED' });
 
     await audit({
-      junction_id,
-      event_type,
-      event_id,
-      vehicle_id,
-      vehicle_type,
-      direction,
+      junction_id, event_type, event_id, vehicle_id, vehicle_type, direction,
       mode: junction.mode,
       previous_state: { queues: prevQueues },
       new_state: { queues: junction.queues },
       result: 'ACCEPTED',
     });
 
+    // Emergency: handle INSIDE this task — no nested enqueue
+    if (event_type === 'VEHICLE_ARRIVED' && vehicle_type === 'EMERGENCY') {
+      await _handleEmergencyInternal(junction, direction, vehicle_id);
+    } else if (event_type === 'VEHICLE_ARRIVED') {
+      // Re-fetch fresh junction state after save before scheduling
+      const fresh = await Junction.findOne({ junctionId: junction_id });
+      await _runSchedulerInternal(fresh);
+    }
+
     emit('junction:updated', await getJunctionState(junction_id));
-
-    // Trigger scheduler after queue change
-    if (event_type === 'VEHICLE_ARRIVED') {
-      await runScheduler(junction_id);
-    }
-
-    return { result: 'ACCEPTED' };
+    return { result: 'ACCEPTED', emergency: vehicle_type === 'EMERGENCY' };
   });
 }
 
 /**
- * Handle emergency vehicle arrival — highest priority preemption.
+ * Emergency handling — runs INSIDE existing queue task, no re-enqueue.
  */
-async function handleEmergencyArrival(junctionId, direction, vehicleId) {
-  await asyncQueue.enqueue(junctionId, async () => {
-    const junction = await Junction.findOne({ junctionId });
-    if (!junction) return;
+async function _handleEmergencyInternal(junction, direction, vehicleId) {
+  const junctionId = junction.junctionId;
+  const prevMode = junction.mode;
+  const prevSignals = { ...junction.actualSignals };
 
-    const prevMode = junction.mode;
-    const prevSignals = { ...junction.actualSignals };
+  clearTransitionTimer(junctionId);
 
-    // Cancel any active transition timer
-    clearTransitionTimer(junctionId);
+  junction.mode = MODE.EMERGENCY;
+  junction.emergencyActive = true;
+  junction.emergencyDirection = direction;
 
-    junction.mode = MODE.EMERGENCY;
-    junction.emergencyActive = true;
-    junction.emergencyDirection = direction;
+  const emergencyGroup = getGroupForDirection(direction);
+  const targetSignals = TrafficStateMachine.signalsForGroup(emergencyGroup, junction.directions);
 
-    const emergencyGroup = getGroupForDirection(direction);
-    const targetSignals = TrafficStateMachine.signalsForGroup(emergencyGroup, junction.directions);
+  await _startTransitionOrApply(junction, targetSignals, 'EMERGENCY');
 
-    // Must still go through YELLOW → ALL_RED if currently conflicting
-    const phases = TrafficStateMachine.requiredTransitionPhases(
-      junction.actualSignals,
-      emergencyGroup,
-      junction.directions
-    );
-
-    junction.desiredSignals = targetSignals;
-
-    if (phases.length === 0) {
-      junction.actualSignals = { ...targetSignals };
-      junction.activeTransition = null;
-      await junction.save();
-      await issueControllerCommand(junctionId, targetSignals);
-    } else {
-      const transition = TrafficStateMachine.buildTransition(
-        junction.actualSignals,
-        targetSignals,
-        junction.directions,
-        'EMERGENCY'
-      );
-      junction.activeTransition = transition;
-      junction.actualSignals = { ...transition.yellowSignals };
-      await junction.save();
-      scheduleTransitionAdvance(junctionId, TIMING.YELLOW_DURATION_MS);
-    }
-
-    await audit({
-      junction_id: junctionId,
-      event_type: 'EMERGENCY_PREEMPTION',
-      vehicle_id: vehicleId,
-      direction,
-      mode: MODE.EMERGENCY,
-      previous_state: { mode: prevMode, signals: prevSignals },
-      new_state: { mode: MODE.EMERGENCY, signals: junction.actualSignals },
-      result: 'INFO',
-    });
-
-    emit('junction:emergency', { junctionId, direction, vehicleId });
-    emit('junction:updated', await getJunctionState(junctionId));
+  await audit({
+    junction_id: junctionId,
+    event_type: 'EMERGENCY_PREEMPTION',
+    vehicle_id: vehicleId,
+    direction,
+    mode: MODE.EMERGENCY,
+    previous_state: { mode: prevMode, signals: prevSignals },
+    new_state: { mode: MODE.EMERGENCY, desiredSignals: targetSignals },
+    result: 'INFO',
   });
+
+  emit('junction:emergency', { junctionId, direction, vehicleId });
 }
 
 /**
- * Process a manual override command.
+ * Process operator command — serialized via queue.
  */
 async function processCommand(junctionId, command, payload = {}) {
   return asyncQueue.enqueue(junctionId, async () => {
@@ -397,31 +343,24 @@ async function processCommand(junctionId, command, payload = {}) {
     if (!junction) return { error: 'Junction not found' };
 
     const prevMode = junction.mode;
-    const prevSignals = { ...junction.actualSignals };
 
     if (command === 'MANUAL_GREEN_REQUEST') {
       const { direction, operatorId } = payload;
 
-      // Emergency takes priority
       if (junction.mode === MODE.EMERGENCY) {
         await audit({
-          junction_id: junctionId,
-          event_type: 'MANUAL_OVERRIDE_REJECTED',
-          direction,
-          mode: junction.mode,
-          result: 'REJECTED',
-          reason: 'Emergency mode active — manual override rejected',
-          operator_id: operatorId,
+          junction_id: junctionId, event_type: 'MANUAL_OVERRIDE_REJECTED',
+          direction, mode: junction.mode, result: 'REJECTED',
+          reason: 'Emergency mode active', operator_id: operatorId,
         });
         return { error: 'Emergency mode active — manual override rejected' };
       }
 
-      if (!junction.directions.includes(direction)) {
+      if (!direction || !junction.directions.includes(direction)) {
         return { error: `Invalid direction: ${direction}` };
       }
 
       clearTransitionTimer(junctionId);
-
       junction.mode = MODE.MANUAL;
       junction.manualOverride = {
         direction,
@@ -430,46 +369,20 @@ async function processCommand(junctionId, command, payload = {}) {
         operatorId: operatorId || 'OPERATOR',
       };
 
-      const manualGroup = getGroupForDirection(direction);
-      const targetSignals = TrafficStateMachine.signalsForGroup(manualGroup, junction.directions);
-      junction.desiredSignals = targetSignals;
-
-      const phases = TrafficStateMachine.requiredTransitionPhases(
-        junction.actualSignals,
-        manualGroup,
-        junction.directions
+      const targetSignals = TrafficStateMachine.signalsForGroup(
+        getGroupForDirection(direction), junction.directions
       );
 
-      if (phases.length === 0) {
-        junction.actualSignals = { ...targetSignals };
-        junction.activeTransition = null;
-        await junction.save();
-        await issueControllerCommand(junctionId, targetSignals);
-      } else {
-        const transition = TrafficStateMachine.buildTransition(
-          junction.actualSignals,
-          targetSignals,
-          junction.directions,
-          'MANUAL'
-        );
-        junction.activeTransition = transition;
-        junction.actualSignals = { ...transition.yellowSignals };
-        await junction.save();
-        scheduleTransitionAdvance(junctionId, TIMING.YELLOW_DURATION_MS);
-      }
+      await _startTransitionOrApply(junction, targetSignals, 'MANUAL');
 
-      // Schedule manual override expiry
       setTimeout(() => expireManualOverride(junctionId), TIMING.MANUAL_OVERRIDE_EXPIRY_MS);
 
       await audit({
-        junction_id: junctionId,
-        event_type: 'MANUAL_OVERRIDE_ACTIVATED',
-        direction,
-        mode: MODE.MANUAL,
-        previous_state: { mode: prevMode, signals: prevSignals },
-        new_state: { mode: MODE.MANUAL, signals: junction.actualSignals },
-        result: 'ACCEPTED',
-        operator_id: operatorId,
+        junction_id: junctionId, event_type: 'MANUAL_OVERRIDE_ACTIVATED',
+        direction, mode: MODE.MANUAL,
+        previous_state: { mode: prevMode },
+        new_state: { mode: MODE.MANUAL, desiredSignals: targetSignals },
+        result: 'ACCEPTED', operator_id: operatorId,
       });
 
       emit('junction:updated', await getJunctionState(junctionId));
@@ -477,24 +390,27 @@ async function processCommand(junctionId, command, payload = {}) {
     }
 
     if (command === 'RETURN_TO_AUTOMATIC') {
+      clearTransitionTimer(junctionId);
       junction.mode = MODE.AUTOMATIC;
       junction.emergencyActive = false;
       junction.emergencyDirection = null;
       junction.manualOverride = undefined;
+      junction.activeTransition = null;
       await junction.save();
 
       await audit({
-        junction_id: junctionId,
-        event_type: 'RETURN_TO_AUTOMATIC',
+        junction_id: junctionId, event_type: 'RETURN_TO_AUTOMATIC',
         mode: MODE.AUTOMATIC,
         previous_state: { mode: prevMode },
         new_state: { mode: MODE.AUTOMATIC },
-        result: 'ACCEPTED',
-        operator_id: payload.operatorId,
+        result: 'ACCEPTED', operator_id: payload.operatorId,
       });
 
       emit('junction:updated', await getJunctionState(junctionId));
-      await runScheduler(junctionId);
+
+      // Run scheduler inside same task
+      const fresh = await Junction.findOne({ junctionId });
+      await _runSchedulerInternal(fresh);
       return { result: 'ACCEPTED', mode: MODE.AUTOMATIC };
     }
 
@@ -502,9 +418,6 @@ async function processCommand(junctionId, command, payload = {}) {
   });
 }
 
-/**
- * Expire a manual override after timeout.
- */
 async function expireManualOverride(junctionId) {
   await asyncQueue.enqueue(junctionId, async () => {
     const junction = await Junction.findOne({ junctionId });
@@ -514,31 +427,28 @@ async function expireManualOverride(junctionId) {
     junction.manualOverride = undefined;
     await junction.save();
 
-    await audit({
-      junction_id: junctionId,
-      event_type: 'MANUAL_OVERRIDE_EXPIRED',
-      mode: MODE.AUTOMATIC,
-      result: 'INFO',
-    });
-
+    await audit({ junction_id: junctionId, event_type: 'MANUAL_OVERRIDE_EXPIRED', mode: MODE.AUTOMATIC, result: 'INFO' });
     emit('junction:updated', await getJunctionState(junctionId));
-    await runScheduler(junctionId);
+
+    const fresh = await Junction.findOne({ junctionId });
+    await _runSchedulerInternal(fresh);
   });
 }
 
 /**
- * Process controller ACK/NACK/OFFLINE response.
+ * Process controller ACK/NACK/OFFLINE.
+ * Only ACK updates actualSignals. Stale ACKs (command no longer pending) are ignored.
  */
 async function processControllerResponse(junctionId, commandId, responseType, simulatedDelay = 0) {
   const respond = async () => {
     await asyncQueue.enqueue(junctionId, async () => {
       const cmd = await ControllerCommand.findOne({ command_id: commandId });
-      if (!cmd || cmd.status !== 'PENDING') return;
+      if (!cmd || cmd.status !== 'PENDING') return; // stale ACK — ignore
 
       clearCommandTimeout(junctionId, commandId);
 
-      cmd.status = responseType === CONTROLLER_RESPONSE.ACK || responseType === CONTROLLER_RESPONSE.DELAYED_ACK
-        ? 'ACK' : responseType;
+      const isAck = responseType === CONTROLLER_RESPONSE.ACK || responseType === CONTROLLER_RESPONSE.DELAYED_ACK;
+      cmd.status = isAck ? 'ACK' : responseType;
       cmd.responded_at = new Date();
       cmd.response_type = responseType;
       await cmd.save();
@@ -548,21 +458,24 @@ async function processControllerResponse(junctionId, commandId, responseType, si
 
       junction.pendingCommandId = null;
 
-      if (responseType === CONTROLLER_RESPONSE.ACK || responseType === CONTROLLER_RESPONSE.DELAYED_ACK) {
-        junction.controllerStatus = 'ONLINE';
+      if (isAck) {
+        // Only now update actualSignals to match what controller confirmed
+        TrafficStateMachine.assertSafe(cmd.signals); // safety check before applying
         junction.actualSignals = { ...cmd.signals };
-        // Safety check
-        TrafficStateMachine.assertSafe(junction.actualSignals);
+        junction.controllerStatus = 'ONLINE';
+        // If we were DEGRADED due to timeout and now get ACK, recover
+        if (junction.mode === MODE.DEGRADED || junction.mode === MODE.FAIL_SAFE) {
+          junction.mode = MODE.AUTOMATIC;
+        }
       } else if (responseType === CONTROLLER_RESPONSE.NACK) {
+        // NACK: desired ≠ actual → DEGRADED. Do NOT change actualSignals.
         junction.controllerStatus = 'NACK';
         junction.mode = MODE.DEGRADED;
       } else if (responseType === CONTROLLER_RESPONSE.OFFLINE) {
+        // OFFLINE: FAIL_SAFE, force all RED on actual
         junction.controllerStatus = 'OFFLINE';
         junction.mode = MODE.FAIL_SAFE;
-        // Apply ALL_RED for safety
-        junction.actualSignals = Object.fromEntries(
-          junction.directions.map(d => [d, SIGNAL.RED])
-        );
+        junction.actualSignals = Object.fromEntries(junction.directions.map(d => [d, SIGNAL.RED]));
       }
 
       await junction.save();
@@ -588,17 +501,12 @@ async function processControllerResponse(junctionId, commandId, responseType, si
   return { result: 'PROCESSED' };
 }
 
-/**
- * Get current junction state (for API responses and Socket.IO emissions).
- */
 async function getJunctionState(junctionId) {
-  const junction = await Junction.findOne({ junctionId }).lean();
-  return junction;
+  return Junction.findOne({ junctionId }).lean();
 }
 
 /**
- * Crash recovery — called on server startup.
- * Reconciles desired vs actual states and resumes interrupted transitions.
+ * Crash recovery — runs before server accepts requests.
  */
 async function recoverAllJunctions() {
   const junctions = await Junction.find({});
@@ -607,7 +515,15 @@ async function recoverAllJunctions() {
   for (const junction of junctions) {
     const junctionId = junction.junctionId;
 
-    // Check for pending controller commands that may have timed out
+    // Check expired manual override
+    if (junction.mode === MODE.MANUAL && junction.manualOverride?.expiresAt) {
+      if (new Date(junction.manualOverride.expiresAt) < new Date()) {
+        await Junction.updateOne({ junctionId }, { mode: MODE.AUTOMATIC, manualOverride: null });
+        console.log(`[RECOVERY] Junction ${junctionId}: manual override expired → AUTOMATIC`);
+      }
+    }
+
+    // Check pending controller commands
     const pendingCmd = junction.pendingCommandId
       ? await ControllerCommand.findOne({ command_id: junction.pendingCommandId })
       : null;
@@ -617,15 +533,11 @@ async function recoverAllJunctions() {
       const timeoutAt = new Date(pendingCmd.timeout_at).getTime();
 
       if (now > timeoutAt) {
-        // Command timed out during downtime
         await handleCommandTimeout(junctionId, pendingCmd.command_id);
-        console.log(`[RECOVERY] Junction ${junctionId}: command timed out during downtime → DEGRADED`);
+        console.log(`[RECOVERY] Junction ${junctionId}: command timed out → DEGRADED`);
         continue;
       }
-
-      // Re-schedule remaining timeout
-      const remaining = timeoutAt - now;
-      scheduleCommandTimeout(junctionId, pendingCmd.command_id, remaining);
+      scheduleCommandTimeout(junctionId, pendingCmd.command_id, timeoutAt - now);
     }
 
     // Resume interrupted transitions
@@ -633,22 +545,30 @@ async function recoverAllJunctions() {
       const transition = junction.activeTransition;
       const elapsed = Date.now() - new Date(transition.phaseStartedAt).getTime();
       const phaseDuration = transition.phase === TRANSITION_PHASE.YELLOW
-        ? TIMING.YELLOW_DURATION_MS
-        : TIMING.ALL_RED_DURATION_MS;
+        ? TIMING.YELLOW_DURATION_MS : TIMING.ALL_RED_DURATION_MS;
       const remaining = Math.max(0, phaseDuration - elapsed);
 
-      console.log(`[RECOVERY] Junction ${junctionId}: resuming ${transition.phase} transition in ${remaining}ms`);
+      console.log(`[RECOVERY] Junction ${junctionId}: resuming ${transition.phase} in ${remaining}ms`);
       scheduleTransitionAdvance(junctionId, remaining);
+      continue;
     }
 
-    // If desired ≠ actual and no active transition, enter DEGRADED
+    // Desired ≠ actual and no active transition → DEGRADED
     const desiredStr = JSON.stringify(junction.desiredSignals);
     const actualStr = JSON.stringify(junction.actualSignals);
-    if (desiredStr !== actualStr && !junction.activeTransition && junction.mode !== MODE.DEGRADED) {
+    if (desiredStr !== actualStr && junction.mode !== MODE.DEGRADED && junction.mode !== MODE.FAIL_SAFE) {
       await Junction.updateOne({ junctionId }, { mode: MODE.DEGRADED });
       console.log(`[RECOVERY] Junction ${junctionId}: desired/actual mismatch → DEGRADED`);
     }
   }
+}
+
+// Public scheduler (used by routes if needed)
+async function runScheduler(junctionId) {
+  await asyncQueue.enqueue(junctionId, async () => {
+    const junction = await Junction.findOne({ junctionId });
+    if (junction) await _runSchedulerInternal(junction);
+  });
 }
 
 module.exports = {

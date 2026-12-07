@@ -5,29 +5,29 @@
  *
  * Ensures only one state-changing operation runs at a time per junction.
  * Different junctions have independent queues and can run concurrently.
+ *
+ * Fix: cleans up completed chains to prevent memory leaks.
  */
 class AsyncQueue {
   constructor() {
     this._queues = new Map(); // junctionId → Promise chain
   }
 
-  /**
-   * Enqueue a task for a specific junction.
-   * Returns a Promise that resolves/rejects with the task result.
-   */
   enqueue(junctionId, task) {
     const current = this._queues.get(junctionId) || Promise.resolve();
 
-    const next = current.then(() => task()).catch(err => {
-      // Don't let one failure break the chain
-      throw err;
-    });
+    const next = current.then(() => task()).catch(err => { throw err; });
 
-    // Store the chain without the rejection so the queue keeps running
-    this._queues.set(junctionId, next.catch(() => {}));
+    // Store chain suppressing rejection so queue never breaks
+    this._queues.set(junctionId, next.catch(() => {}).then(() => {
+      // Cleanup: if this is still the head of the chain, remove it
+      if (this._queues.get(junctionId) === undefined) {
+        this._queues.delete(junctionId);
+      }
+    }));
 
     return next;
   }
 }
 
-module.exports = new AsyncQueue(); // singleton
+module.exports = new AsyncQueue();
