@@ -53,6 +53,16 @@ async function _issueControllerCommand(junctionId, desiredSignals) {
   const commandId = uuidv4();
   const timeoutMs = parseInt(process.env.CONTROLLER_TIMEOUT_MS) || 5000;
 
+  // Cancel any existing pending command before issuing a new one
+  const junction = await Junction.findOne({ junctionId });
+  if (junction?.pendingCommandId) {
+    clearCommandTimeout(junctionId, junction.pendingCommandId);
+    await ControllerCommand.updateOne(
+      { command_id: junction.pendingCommandId, status: 'PENDING' },
+      { status: 'SUPERSEDED', responded_at: new Date() }
+    );
+  }
+
   await ControllerCommand.create({
     command_id: commandId,
     junction_id: junctionId,
@@ -375,7 +385,9 @@ async function processCommand(junctionId, command, payload = {}) {
 
       await _startTransitionOrApply(junction, targetSignals, 'MANUAL');
 
-      setTimeout(() => expireManualOverride(junctionId), TIMING.MANUAL_OVERRIDE_EXPIRY_MS);
+      // Store expiresAt token to prevent stale timer from expiring a newer override
+      const expiresAt = junction.manualOverride.expiresAt;
+      setTimeout(() => expireManualOverride(junctionId, expiresAt), TIMING.MANUAL_OVERRIDE_EXPIRY_MS);
 
       await audit({
         junction_id: junctionId, event_type: 'MANUAL_OVERRIDE_ACTIVATED',
@@ -418,10 +430,17 @@ async function processCommand(junctionId, command, payload = {}) {
   });
 }
 
-async function expireManualOverride(junctionId) {
+async function expireManualOverride(junctionId, expiresAt) {
   await asyncQueue.enqueue(junctionId, async () => {
     const junction = await Junction.findOne({ junctionId });
     if (!junction || junction.mode !== MODE.MANUAL) return;
+
+    // Guard: only expire if this timer matches the current override's expiresAt
+    if (junction.manualOverride?.expiresAt) {
+      const storedExpiry = new Date(junction.manualOverride.expiresAt).getTime();
+      const timerExpiry = new Date(expiresAt).getTime();
+      if (storedExpiry !== timerExpiry) return; // newer override exists, skip
+    }
 
     junction.mode = MODE.AUTOMATIC;
     junction.manualOverride = undefined;
@@ -472,10 +491,11 @@ async function processControllerResponse(junctionId, commandId, responseType, si
         junction.controllerStatus = 'NACK';
         junction.mode = MODE.DEGRADED;
       } else if (responseType === CONTROLLER_RESPONSE.OFFLINE) {
-        // OFFLINE: FAIL_SAFE, force all RED on actual
-        junction.controllerStatus = 'OFFLINE';
+        // OFFLINE: FAIL_SAFE — preserve last confirmed actual, mark status UNKNOWN
+        // Never assume signals are RED; physical state is unknown
+        junction.controllerStatus = 'UNKNOWN';
         junction.mode = MODE.FAIL_SAFE;
-        junction.actualSignals = Object.fromEntries(junction.directions.map(d => [d, SIGNAL.RED]));
+        // actualSignals intentionally NOT changed — last confirmed state preserved
       }
 
       await junction.save();

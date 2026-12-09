@@ -300,7 +300,7 @@ On backend restart, `recoverAllJunctions()` runs before accepting requests:
 AI tools were used as development assistants throughout the project development process.
 
 **AI Tools Used:**
-- **Cloud AI:** Understanding requirements, planning architecture, explaining complex backend logic, and debugging.
+- **Claude AI:** Understanding requirements, planning architecture, explaining complex backend logic, and debugging.
 
 **Areas of AI Assistance:**
 - Understanding the traffic signal state machine.

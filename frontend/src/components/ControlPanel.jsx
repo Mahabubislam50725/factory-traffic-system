@@ -3,15 +3,21 @@ import { v4 as uuidv4 } from 'uuid';
 import { ingestEvent, sendCommand, controllerAck, getPendingCommands } from '../services/api';
 
 const VEHICLE_TYPES = ['TRUCK', 'FORKLIFT', 'EMPLOYEE_VEHICLE', 'AGV', 'EMERGENCY'];
-const DIRECTIONS = ['NORTH', 'SOUTH', 'EAST', 'WEST'];
 
-export function ControlPanel({ junctionId, onAction }) {
+export function ControlPanel({ junctionId, junction, onAction }) {
+  const directions = junction?.directions || ['NORTH', 'SOUTH', 'EAST', 'WEST'];
   const [vType, setVType] = useState('TRUCK');
-  const [vDir, setVDir] = useState('NORTH');
+  const [vDir, setVDir] = useState('');
   const [vId, setVId] = useState('');
-  const [manualDir, setManualDir] = useState('NORTH');
+  const [manualDir, setManualDir] = useState('');
   const [msg, setMsg] = useState(null);
   const [busy, setBusy] = useState(false);
+
+  // Reset direction selections when junction changes
+  useState(() => {
+    setVDir(directions[0] || '');
+    setManualDir(directions[0] || '');
+  });
 
   const notify = (text, ok = true) => setMsg({ text, ok });
 
@@ -104,7 +110,7 @@ export function ControlPanel({ junctionId, onAction }) {
           <label className="text-[10px] text-slate-500 block mb-1">DIRECTION</label>
           <select value={vDir} onChange={e => setVDir(e.target.value)}
             className="w-full bg-slate-800 border border-slate-600 text-white text-xs rounded px-2 py-1">
-            {DIRECTIONS.map(d => <option key={d}>{d}</option>)}
+            {directions.map(d => <option key={d}>{d}</option>)}
           </select>
         </div>
         <div>
@@ -127,7 +133,7 @@ export function ControlPanel({ junctionId, onAction }) {
           <label className="text-[10px] text-slate-500">MANUAL DIR:</label>
           <select value={manualDir} onChange={e => setManualDir(e.target.value)}
             className="bg-slate-800 border border-slate-600 text-white text-xs rounded px-2 py-1">
-            {DIRECTIONS.map(d => <option key={d}>{d}</option>)}
+            {directions.map(d => <option key={d}>{d}</option>)}
           </select>
         </div>
         <div className="flex flex-wrap gap-2">

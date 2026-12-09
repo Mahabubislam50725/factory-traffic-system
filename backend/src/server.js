@@ -23,8 +23,26 @@ const io = new Server(server, {
 junctionService.setIO(io);
 
 // Middleware
-app.use(cors());
-app.use(express.json());
+app.use(cors({
+  origin: process.env.CORS_ORIGIN || 'http://localhost:3000',
+  methods: ['GET', 'POST'],
+}));
+app.use(express.json({ limit: '50kb' })); // prevent large payload attacks
+
+// Simple in-memory rate limiter for telemetry endpoint
+const telemetryHits = new Map();
+app.use('/api/telemetry', (req, res, next) => {
+  const ip = req.ip;
+  const now = Date.now();
+  const windowMs = 60_000;
+  const maxRequests = 200;
+  const entry = telemetryHits.get(ip) || { count: 0, start: now };
+  if (now - entry.start > windowMs) { entry.count = 0; entry.start = now; }
+  entry.count++;
+  telemetryHits.set(ip, entry);
+  if (entry.count > maxRequests) return res.status(429).json({ error: 'Rate limit exceeded' });
+  next();
+});
 
 // Health check
 app.get('/health', (req, res) => res.json({ status: 'ok', timestamp: new Date() }));

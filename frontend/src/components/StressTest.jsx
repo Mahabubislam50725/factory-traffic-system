@@ -1,7 +1,22 @@
 import { useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
-import { ingestEvent, sendCommand } from '../services/api';
+import { ingestEvent, sendCommand, getJunction } from '../services/api';
 import { Zap } from 'lucide-react';
+
+function checkSafetyInvariants(junction) {
+  const violations = [];
+  const actual = junction.actualSignals || {};
+  const desired = junction.desiredSignals || {};
+  const conflictPairs = [['NORTH','EAST'],['NORTH','WEST'],['SOUTH','EAST'],['SOUTH','WEST']];
+
+  for (const [a, b] of conflictPairs) {
+    if (actual[a] === 'GREEN' && actual[b] === 'GREEN')
+      violations.push(`SAFETY VIOLATION: actual ${a}+${b} both GREEN`);
+    if (desired[a] === 'GREEN' && desired[b] === 'GREEN')
+      violations.push(`SAFETY VIOLATION: desired ${a}+${b} both GREEN`);
+  }
+  return violations;
+}
 
 export function StressTest({ junctionId, onComplete }) {
   const [running, setRunning] = useState(false);
@@ -23,6 +38,17 @@ export function StressTest({ junctionId, onComplete }) {
 
     const settled = await Promise.allSettled(events.map(e => e.fn()));
 
+    // Fetch final junction state and verify safety invariants
+    let safetyViolations = [];
+    let finalState = null;
+    try {
+      const { data } = await getJunction(junctionId);
+      finalState = data;
+      safetyViolations = checkSafetyInvariants(data);
+    } catch (e) {
+      safetyViolations = ['Could not fetch junction state for safety check'];
+    }
+
     const output = events.map((e, i) => {
       const r = settled[i];
       return {
@@ -32,13 +58,15 @@ export function StressTest({ junctionId, onComplete }) {
       };
     });
 
-    setResults(output);
+    setResults({ events: output, safetyViolations, finalState });
     setRunning(false);
     onComplete?.();
   };
 
+  const safe = results && results.safetyViolations.length === 0;
+
   return (
-    <div className="bg-slate-900 border border-yellow-700 rounded-xl p-4">
+    <div className={`bg-slate-900 border rounded-xl p-4 ${ results ? (safe ? 'border-green-700' : 'border-red-700') : 'border-yellow-700' }`}>
       <div className="flex items-center justify-between mb-3">
         <h3 className="text-sm font-bold text-yellow-300 tracking-wider flex items-center gap-2">
           <Zap size={16} /> CONCURRENT STRESS TEST
@@ -54,7 +82,7 @@ export function StressTest({ junctionId, onComplete }) {
 
       {results && (
         <div className="space-y-2 mt-3">
-          {results.map((r, i) => (
+          {results.events.map((r, i) => (
             <div key={i} className={`flex items-start gap-2 text-xs p-2 rounded border ${
               r.status === 'fulfilled' ? 'bg-green-950 border-green-800' : 'bg-red-950 border-red-800'
             }`}>
@@ -69,9 +97,25 @@ export function StressTest({ junctionId, onComplete }) {
               </div>
             </div>
           ))}
-          <div className="text-xs text-slate-400 mt-2 font-mono">
-            ✓ All {results.filter(r => r.status === 'fulfilled').length}/{results.length} events processed without state corruption
+
+          {/* Safety invariant result */}
+          <div className={`p-2 rounded border text-xs font-mono ${
+            safe ? 'bg-green-950 border-green-700 text-green-300' : 'bg-red-950 border-red-700 text-red-300'
+          }`}>
+            {safe
+              ? '✅ SAFETY INVARIANTS VERIFIED: No conflicting GREENs detected'
+              : results.safetyViolations.map((v, i) => <div key={i}>❌ {v}</div>)
+            }
           </div>
+
+          {results.finalState && (
+            <div className="text-[10px] font-mono text-slate-500 p-2 bg-slate-800 rounded">
+              Final mode: <span className="text-yellow-400">{results.finalState.mode}</span> |
+              Actual: {Object.entries(results.finalState.actualSignals || {}).map(([d,s]) =>
+                <span key={d} className={`ml-1 ${s==='GREEN'?'text-green-400':s==='YELLOW'?'text-yellow-400':'text-red-400'}`}>{d}:{s}</span>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

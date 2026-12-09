@@ -118,7 +118,7 @@ function AppInner() {
 
             {/* Right: Controls */}
             <div className="space-y-4">
-              <ControlPanel junctionId={selectedJunctionId} onAction={() => { refresh(); loadAll(); }} />
+              <ControlPanel junctionId={selectedJunctionId} junction={junction} onAction={() => { refresh(); loadAll(); }} />
             </div>
           </div>
         )}
